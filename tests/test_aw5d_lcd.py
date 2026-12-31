@@ -9,9 +9,57 @@ needed, so they run anywhere. Run with:
 import os
 import sys
 import unittest
+import tempfile
+from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import aw5d_lcd as a  # noqa: E402
+
+
+class LevelplayTest(unittest.TestCase):
+    def test_cycle(self):
+        expected = ("0700000309000003", "0701000005000101", "0702000204000000",
+                    "0703030500000600", "0704000909000100")
+        frames = a.reports(a.LEVELPLAY, 5, 3500, 39)
+        self.assertEqual(frames, tuple(bytes.fromhex(x) + bytes(56) for x in expected))
+        self.assertEqual(a.reports(a.PRODUCT_ID, 5, 3500, 39), (a.build_packet(5, 3500, 39),))
+
+    def test_limits(self):
+        frames = a.reports(a.LEVELPLAY, 100, 11000, 105)
+        self.assertEqual(frames[0][3:8], bytes.fromhex("09 09 90 00 0c"))
+        self.assertEqual(frames[1][3:7], bytes.fromhex("09 09 00 06"))
+        self.assertEqual(frames[3][2:7], bytes.fromhex("09 09 09 09 09"))
+        self.assertEqual(a.gauge(0, 20, 90, 12), 0)
+        self.assertEqual(a.gauge(5, 20, 90, 12), 1)
+
+    def test_writes(self):
+        frames = a.reports(a.LEVELPLAY, 5, 3500, 39)
+        with mock.patch.object(a.os, "write", return_value=64) as write, \
+                mock.patch.object(a.time, "sleep") as sleep:
+            a.write_reports(4, frames)
+            self.assertEqual(write.call_args_list, [mock.call(4, f) for f in frames])
+            self.assertEqual(sleep.call_args_list, [mock.call(0.015)] * 4)
+            write.return_value = 63
+            with self.assertRaises(OSError):
+                a.write_reports(4, frames)
+
+    def test_skip_keyboard_and_unsupported_pid(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(a, "HID_ROOT", Path(directory)):
+            for index, interface in enumerate(("00", "01")):
+                node = Path(directory) / f"hidraw{index}"
+                dev = node / "device"
+                dev.mkdir(parents=True)
+                (node / "bInterfaceNumber").write_text(interface)
+                (dev / "uevent").write_text("HID_ID=0003:00003402:00000406")
+                (dev / "report_descriptor").write_bytes(bytes.fromhex("06 01 ff 09 01 a1 01 85 07"))
+            self.assertEqual(a.find_hidraw(), "/dev/hidraw1")
+            (dev / "report_descriptor").write_bytes(b"")
+            self.assertIsNone(a.find_hidraw())
+            (dev / "uevent").write_text("HID_ID=0003:00003402:00000405")
+            self.assertIsNone(a.find_hidraw())
+
+
 
 
 class BuildPacketTest(unittest.TestCase):
