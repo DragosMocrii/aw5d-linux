@@ -19,6 +19,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARE_DIR="$HOME/.local/share/aw5d-lcd"
 UNIT_DIR="$HOME/.config/systemd/user"
 UDEV_RULE="/etc/udev/rules.d/99-aw5d-lcd.rules"
+LEVELPLAY_RULE="/etc/udev/rules.d/70-aw5d-levelplay.rules"
 SERVICE="aw5d-lcd.service"
 # Where the `aw5d-lcd` command goes. Override with AW5D_BIN_DIR, e.g.
 #   AW5D_BIN_DIR=/usr/local/bin ./install.sh   (system-wide; may prompt for sudo on write)
@@ -50,9 +51,9 @@ uninstall() {
     rm -rf "$SHARE_DIR" "$HOME/.local/share/aw5d-lcd-src"
     rm -f "$HOME/.config/aw5d-lcd.env"
     rm -f "$LAUNCHER" 2>/dev/null || sudo rm -f "$LAUNCHER"
-    if [[ -f "$UDEV_RULE" ]]; then
+    if [[ -f "$UDEV_RULE" || -f "$LEVELPLAY_RULE" ]]; then
         log "removing udev rule (sudo)"
-        sudo rm -f "$UDEV_RULE"
+        sudo rm -f "$UDEV_RULE" "$LEVELPLAY_RULE"
         sudo udevadm control --reload-rules || true
     fi
     log "uninstalled. (linger left enabled; disable with: loginctl disable-linger $USER)"
@@ -109,6 +110,7 @@ exec \"$PYTHON\" \"$SHARE_DIR/aw5d_lcd.py\" \"\$@\""
 
     log "installing udev rule -> $UDEV_RULE (sudo)"
     sudo install -m 0644 "$REPO_DIR/udev/99-aw5d-lcd.rules" "$UDEV_RULE"
+    sudo install -m 0644 "$REPO_DIR/udev/70-aw5d-levelplay.rules" "$LEVELPLAY_RULE"
     sudo udevadm control --reload-rules
     sudo udevadm trigger --subsystem-match=hidraw 2>/dev/null || true
 

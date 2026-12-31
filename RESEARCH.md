@@ -166,9 +166,7 @@ them, so exact-match isn't needed).
 
 - **Custom-image / GIF "ScreenTime" mode** (a JPEG streamed over report `0x10`) is intentionally
   **out of scope** — only the firmware-drawn stock CPU gauge is implemented. PRs welcome.
-- **Other variants:** only PID `0x0407` ("CoolerMaster") is confirmed. The `0x0405`/`0x0406`
-  (1029/1030, "Levelplay") units almost certainly speak the same report but are **untested** — if
-  you have one, please open an issue with your `lsusb` line and whether the gauge lights up.
+- PID `0x0405` remains untested. Please report it separately.
 - **Non-AMD sensors:** temperature auto-detects `k10temp`/`zenpower`/`coretemp`; anything else
   works by pointing `--temp-input` at the right `hwmonN/tempN_input`.
 
@@ -226,3 +224,28 @@ README's *Authorship & AI disclosure*.
 - `Blaster4385/deepcool-display-linux` — reads Linux CPU temp → pushes to a round LCD over HID
 - `Lexonight1/thermalright-trcc-linux` — Thermalright LCD Control Center, Linux port
 - `sgtaziz/lian-li-linux` — Lian Li LCD streaming (Rust + hidapi + ffmpeg)
+
+## Levelplay (3402:0406)
+
+A standalone Python prototype successfully drove this panel on Pop!_OS.
+The format was inferred through static analysis of Nexus 3.1.14 for
+interoperability and tested on hardware. No vendor code or binaries are
+included. The test vectors are constructed examples, not USB captures.
+
+Interface 01 contains vendor usage page FF01, report ID 07. Interface 00
+is a keyboard. Each update writes five zero-filled 64-byte reports in order,
+with about 15 ms between writes. Byte 0 is 07 and byte 1 is the index below.
+Each decimal digit occupies one byte, most significant first, clamped to fit.
+
+| Index | Other fields (zero-based offsets) |
+|---|---|
+| 0 | 3–4 temperature °C, 5 usage tens digit shifted left four bits, 7 temperature gauge |
+| 1 | 3–4 CPU usage %, 6 usage gauge, 7 fixed 1 |
+| 2 | 3 fixed 2, 4 fixed 4 |
+| 3 | 2–5 CPU MHz, 6 frequency gauge |
+| 4 | 3 fixed 9, 4 fixed 9, 6 fixed 1 |
+
+Gauge ranges are 20–90 °C (12 steps), 0–100% (6), and 800–5000 MHz (9).
+Nonpositive inputs produce zero. Positive inputs scale linearly, round to
+nearest with ties to even, and clamp to at least one step and at most full.
+The meaning of the fixed fields remains unknown.

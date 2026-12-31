@@ -35,12 +35,14 @@ See the "Authorship & AI disclosure" section of the README.
 Requires only the Python 3 standard library.  Reads sensors from sysfs
 (``k10temp`` for CPU temperature, ``/proc/stat`` for usage, ``cpufreq`` for
 clock) so it needs no external tools.  The hidraw node must be writable by the
-running user (see udev/99-aw5d-lcd.rules).
+running user (see udev/). Levelplay 3402:0406 uses five report-7 writes
+per update instead of the CoolerMaster format above. See RESEARCH.md.
 """
 
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 import glob
 import os
 import re
@@ -51,6 +53,8 @@ import time
 
 VENDOR_ID = 0x3402
 PRODUCT_ID = 0x0407
+LEVELPLAY = 0x0406
+HID_ROOT = Path("/sys/class/hidraw")
 
 REPORT_ID = 0x10
 REPORT_LEN = 64  # report id + 63 payload bytes
@@ -70,19 +74,37 @@ MIN_INTERVAL = 0.05        # hard floor to avoid a busy loop
 _HID_ID_RE = re.compile(r"HID_ID=[0-9A-Fa-f]+:0*([0-9A-Fa-f]+):0*([0-9A-Fa-f]+)")
 
 
-def find_hidraw(vid: int = VENDOR_ID, pid: int = PRODUCT_ID) -> str | None:
-    """Return ``/dev/hidrawN`` for the first HID node matching *vid*:*pid*."""
-    for path in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
-        uevent = os.path.join(path, "device", "uevent")
-        try:
-            with open(uevent) as fh:
-                data = fh.read()
-        except OSError:
-            continue
-        m = _HID_ID_RE.search(data)
-        if m and int(m.group(1), 16) == vid and int(m.group(2), 16) == pid:
-            return "/dev/" + os.path.basename(path)
+def display_pid(path: str) -> int | None:
+    """Check the display interface, including when --device names a symlink."""
+    dev = HID_ROOT / Path(path).resolve().name / "device"
+    try:
+        match = _HID_ID_RE.search((dev / "uevent").read_text())
+        if not match or int(match[1], 16) != VENDOR_ID:
+            return None
+        pid = int(match[2], 16)
+        if pid == PRODUCT_ID:
+            return pid
+        # Interface 00 is a keyboard. Require the vendor collection on 01.
+        if pid == LEVELPLAY and (dev.resolve().parent / "bInterfaceNumber").read_text().strip() == "01":
+            descriptor = (dev / "report_descriptor").read_bytes()
+            if bytes.fromhex("06 01 ff 09 01 a1 01 85 07") in descriptor:
+                return pid
+    except OSError:
+        pass
     return None
+
+
+def find_hidraw() -> str | None:
+    """Prefer the original CoolerMaster if both variants are attached."""
+    levelplay = None
+    for node in sorted(HID_ROOT.glob("hidraw*")):
+        path = "/dev/" + node.name
+        pid = display_pid(path)
+        if pid == PRODUCT_ID:
+            return path
+        if pid == LEVELPLAY:
+            levelplay = path
+    return levelplay
 
 
 # --------------------------------------------------------------------------- #
@@ -164,6 +186,48 @@ def read_avg_mhz() -> int:
 # --------------------------------------------------------------------------- #
 # Packet
 # --------------------------------------------------------------------------- #
+
+
+def digits(value: int, width: int) -> bytes:
+    value = min(max(value, 0), 10**width - 1)
+    return bytes(map(int, str(value).zfill(width)))
+
+
+def gauge(value: int, low: int, high: int, steps: int) -> int:
+    if value <= 0:
+        return 0
+    return min(steps, max(1, round((value - low) / (high - low) * steps)))
+
+
+def build_levelplay_cycle(temp_c: int, usage_pct: int, mhz: int) -> tuple[bytes, ...]:
+    """Encode the five ordered Levelplay reports, one decimal digit per byte."""
+    frames = [bytearray([7, index]) + bytearray(62) for index in range(5)]
+    frames[0][3:5] = digits(temp_c, 2)
+    frames[0][5] = digits(usage_pct, 2)[0] << 4
+    frames[0][7] = gauge(temp_c, 20, 90, 12)
+    frames[1][3:5] = digits(usage_pct, 2)
+    frames[1][6] = gauge(usage_pct, 0, 100, 6)
+    frames[1][7] = 1
+    frames[2][3:5] = bytes([2, 4])
+    frames[3][2:6] = digits(mhz, 4)
+    frames[3][6] = gauge(mhz, 800, 5000, 9)
+    frames[4][3:5] = bytes([9, 9])
+    frames[4][6] = 1
+    return tuple(map(bytes, frames))
+
+def reports(pid, usage, mhz, temp):
+    if pid == LEVELPLAY:
+        return build_levelplay_cycle(round(temp), round(usage), mhz)
+    return (build_packet(usage, mhz, temp),)
+
+
+def write_reports(fd, frames):
+    for index, frame in enumerate(frames):
+        if index:
+            time.sleep(0.015)
+        if os.write(fd, frame) != len(frame):
+            raise OSError("short HID write")
+
 
 
 def build_packet(usage: float, mhz: int, temp: float) -> bytes:
@@ -250,6 +314,7 @@ def run(args: argparse.Namespace) -> int:
         return now_times, usage, mhz, temp
 
     fd = -1
+    pid = None
 
     def close_fd():
         nonlocal fd
@@ -273,30 +338,36 @@ def run(args: argparse.Namespace) -> int:
         A transient sensor error just skips this frame (the daemon must survive
         e.g. hwmon renumbering on suspend/resume) rather than crashing.
         """
-        nonlocal prev_times, fd
+        nonlocal prev_times, fd, pid
         try:
             prev_times, usage, mhz, temp = sample(prev_times)
         except (OSError, ValueError, IndexError) as exc:
             log(f"sensor read failed ({exc}); skipping this frame")
             return False
-        pkt = build_packet(usage, mhz, temp)
-        if args.verbose or args.dry_run:
-            log(f"usage={usage:5.1f}%  mhz={mhz:5d}  temp={temp:5.1f}C  ->  " + pkt[:13].hex(" "))
-        if args.dry_run:
-            return True
         if fd < 0:
             dev_path = args.device or find_hidraw()
-            if not dev_path:
-                log(f"device {VENDOR_ID:04x}:{PRODUCT_ID:04x} not found")
+            pid = display_pid(dev_path) if dev_path else None
+            if dev_path and pid is None:
+                log(f"unsupported display interface: {dev_path}")
                 return False
-            try:
-                fd = open_device(dev_path)
-                log(f"opened {dev_path}")
-            except OSError as exc:
-                log(f"cannot open {dev_path}: {exc}")
-                return False
+            if not args.dry_run:
+                if not dev_path:
+                    log("no supported AW5D display found")
+                    return False
+                try:
+                    fd = open_device(dev_path)
+                    log(f"opened {dev_path} (3402:{pid:04x})")
+                except OSError as exc:
+                    log(f"cannot open {dev_path}: {exc}")
+                    return False
+        frames = reports(pid, usage, mhz, temp)
+        if args.verbose or args.dry_run:
+            for pkt in frames:
+                log(f"usage={usage:5.1f}%  mhz={mhz:5d}  temp={temp:5.1f}C  ->  " + pkt[:13].hex(" "))
+        if args.dry_run:
+            return True
         try:
-            os.write(fd, pkt)
+            write_reports(fd, frames)
             return True
         except OSError as exc:
             log(f"write failed ({exc}); will reopen device")
@@ -357,14 +428,14 @@ def doctor() -> int:
            "the driver needs Python 3.8+ (uses bytes.hex separator); please upgrade")
 
     dev = find_hidraw()
-    ok &= _check(f"cooler HID device {VENDOR_ID:04x}:{PRODUCT_ID:04x}", dev is not None,
+    ok &= _check("cooler HID device 3402:0407 or 3402:0406", dev is not None,
                  dev or "NOT FOUND",
                  "is the cooler's USB header plugged in? check `lsusb | grep -i 3402`")
 
     if dev is not None:
         writable = os.access(dev, os.W_OK)
         ok &= _check(f"{dev} writable", writable, "yes" if writable else "PERMISSION DENIED",
-                     f"install the udev rule (udev/99-aw5d-lcd.rules) or: sudo chmod 0666 {dev}")
+                     "re-run install.sh to install the udev rules")
 
     temp_input = find_cpu_temp_input()
     if temp_input:
@@ -384,7 +455,8 @@ def doctor() -> int:
         _check("CPU usage (/proc/stat)", None, "unreadable (usage will read 0)")
 
     temp = read_temp_c(temp_input) if temp_input else 0.0
-    print(f"[INFO] sample frame: {build_packet(0.0, mhz, temp)[:13].hex(' ')}")
+    for frame in reports(display_pid(dev) if dev else None, 0.0, mhz, temp):
+        print(f"[INFO] sample frame: {frame[:13].hex(' ')}")
 
     try:
         import subprocess
@@ -470,11 +542,11 @@ def parse_args(argv=None) -> argparse.Namespace:
                    help="seconds between frames (default: 1.0, or $AW5D_INTERVAL). The panel "
                         "refreshes ~1 Hz; values below ~0.5s add traffic with no visible benefit.")
     p.add_argument("-d", "--device", metavar="PATH",
-                   help="hidraw node to use (default: auto-detect 3402:0407)")
+                   help="hidraw node to use (default: auto-detect 3402:0407 or 3402:0406)")
     p.add_argument("--temp-input", metavar="PATH",
                    help="override the CPU temperature sysfs tempN_input path")
     p.add_argument("--once", action="store_true",
-                   help="send a single frame and exit (for testing)")
+                   help="send one display update and exit (for testing)")
     p.add_argument("--dry-run", action="store_true",
                    help="compute and print packets but do not write to the device")
     p.add_argument("-v", "--verbose", action="store_true",
@@ -493,7 +565,9 @@ def main(argv=None) -> int:
     if args.command == "list" or args.list:
         dev = find_hidraw()
         temp_input = find_cpu_temp_input()
-        print(f"device       : {dev or 'NOT FOUND'}  ({VENDOR_ID:04x}:{PRODUCT_ID:04x})")
+        pid = display_pid(dev) if dev else None
+        label = f"{dev} (3402:{pid:04x})" if pid else "NOT FOUND"
+        print(f"device       : {label}")
         print(f"temp sensor  : {temp_input or 'NOT FOUND'}")
         if temp_input:
             print(f"  current    : {read_temp_c(temp_input):.1f} C")

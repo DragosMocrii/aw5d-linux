@@ -28,6 +28,8 @@ straight from the Linux kernel — so the screen just works, natively.
 > Status: **working** on an iBUYPOWER unit (`3402:0407`, "CoolerMaster" variant)
 > on a Ryzen 7 7800X3D / Bazzite box. The three real readouts — temperature,
 > usage, clock — are exact. Contributions/other variants welcome.
+> Levelplay `3402:0406` also works on Pop!_OS. Its udev rule grants access
+> during an active local login. A lingering user service may retry until login.
 
 ## Why this exists
 
@@ -39,7 +41,10 @@ The full reverse-engineering story and the byte-level protocol are in
 
 ## How it works (short version)
 
-Each ~1 s the driver writes HID **output report `0x10`** (64 bytes) to the
+Levelplay uses five 64-byte reports with ID `0x07`, about 15 ms apart.
+See [RESEARCH.md](RESEARCH.md) for the layout.
+
+On CoolerMaster, each ~1 s the driver writes HID **output report `0x10`** (64 bytes) to the
 cooler's `hidraw` node:
 
 | offset | field | notes |
@@ -61,7 +66,7 @@ library — no pip dependencies.
 
 ## Requirements
 
-- Linux with the cooler on USB (`lsusb` shows `ID 3402:0407`)
+- Linux with the cooler on USB (`lsusb` shows `ID 3402:0407` or `ID 3402:0406`)
 - Python 3.8+
 - An AMD Ryzen box for the temperature sensor out of the box (`k10temp` /
   `zenpower`); Intel `coretemp` is also probed. Any CPU works if you point
@@ -209,7 +214,7 @@ threat model differs.
 ## Contributing
 
 Contributions welcome — especially **reports for other AW5-family variants**
-(`1029` / `1030`, or anything that isn't `3402:0407`). See
+(especially `3402:0405`). See
 [CONTRIBUTING.md](CONTRIBUTING.md) for how to report a variant and the clean-room rule,
 and [RESEARCH.md](RESEARCH.md) for the protocol and how it was reverse-engineered.
 
